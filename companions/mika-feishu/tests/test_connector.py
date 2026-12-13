@@ -67,6 +67,27 @@ class BridgeTests(unittest.TestCase):
         self.assertTrue(self.bridge.receive(event(mid, text)))
         self.bridge.work_once()
 
+    def test_failed_delivery_does_not_block_other_chats(self):
+        for chat in ("a", "b"):
+            self.store.update(chat + ":ou_owner", task_id="task_" + chat)
+        self.api.task = lambda tid: {"task_id": tid, "status": "done", "answer": "done"}
+        attempted = []
+
+        def send(chat, text, key):
+            attempted.append(chat)
+            if len(attempted) == 1:
+                raise TimeoutError("private payload")
+            return {}
+
+        self.bridge.send = send
+        with self.assertLogs(level="WARNING") as logs:
+            self.bridge.poll_once()
+        self.assertNotIn("private payload", str(logs.output))
+        self.assertCountEqual(attempted, ["a", "b"])
+        self.assertEqual("", self.store.session(attempted[0] + ":ou_owner")["notice"])
+        self.assertTrue(self.store.session(attempted[1] + ":ou_owner")["notice"].startswith("terminal:"))
+        self.assertEqual([], self.api.writes)
+
     def test_unauthorized_and_group_never_execute(self):
         self.assertFalse(self.bridge.receive(event(user="ou_other")))
         self.assertFalse(self.bridge.receive(event(chat_type="group")))

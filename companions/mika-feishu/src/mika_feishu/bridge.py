@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import logging
 import secrets
 import threading
 import time
@@ -243,6 +244,14 @@ class Bridge:
         self.store.update(peer, task_id=result["task_id"], conversation=result["conversation"], uncertain=0, notice="")
         self.reply(e, "Task submitted to the phone.\nTask: " + result["task_id"] + "\nUse /status to check or /cancel to request cancellation.")
 
+    def _send_notice(self, chat, text, key):
+        try:
+            return self.send(chat, text, key)
+        except Exception as exc:
+            # SDK failures may contain credentials. Leave this notice pending for the next poll.
+            logging.warning("Status notification failed (%s)", type(exc).__name__)
+            return None
+
     def poll_once(self):
         for row in self.store.execute("SELECT * FROM sessions WHERE task_id IS NOT NULL"):
             s = dict(row)
@@ -268,7 +277,9 @@ class Bridge:
                     if saved_notice == current["notice"] and (status != "waiting_for_answer" or
                             self.store.question(s["peer"], s["task_id"], notice) is not None):
                         continue
-                    sent = self.send(chat, text, hashlib.sha256((s["task_id"] + notice).encode()).hexdigest())
+                    sent = self._send_notice(chat, text, hashlib.sha256((s["task_id"] + notice).encode()).hexdigest())
+                    if sent is None:
+                        continue
                     if status == "waiting_for_answer":
                         self.store.remember_question(s["peer"], s["task_id"], notice, sent)
                     self.store.execute("UPDATE sessions SET notice=? WHERE peer=? AND task_id=?",
@@ -281,8 +292,11 @@ class Bridge:
                             continue
                         notice = "error:" + exc.code
                         if notice != current["notice"]:
-                            self.send(chat, "Cannot track this task (" + exc.code + "). The phone may have restarted or its API changed. No task was resubmitted. Check the phone.",
+                            sent = self._send_notice(chat, "Cannot track this task (" + exc.code + "). The phone may have restarted or its API changed. No task was resubmitted. Check the phone.",
                                       hashlib.sha256((s["task_id"] + notice).encode()).hexdigest())
+                            if sent is None:
+                                self.store.update(s["peer"], uncertain=1)
+                                continue
                         self.store.execute("UPDATE sessions SET uncertain=1, notice=? WHERE peer=? AND task_id=?",
                                            (notice, s["peer"], s["task_id"]))
                 # Transient read failures are retried on the next poll; never repeat writes.
